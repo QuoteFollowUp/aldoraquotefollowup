@@ -292,6 +292,30 @@
     L.REP_ACCOUNTS = out;
     L._repAcctCache = {};
   }
+  // 1b. Merged duplicates (Dec 3 2026): when Fred merges two spellings of one customer on a rep's list in the
+  // Sales Hub, calls that rep logged under the folded name count as calls to the kept account. Uses the app's
+  // own per-rep merges (REP_ACCOUNT_MERGES), so it is scoped to that rep exactly like the merges built in.
+  var mergesJson = "";
+  function applyMerges(L, merges) {
+    var j = JSON.stringify(merges);
+    if (j === mergesJson || !L.REP_ACCOUNT_MERGES) return;
+    mergesJson = j;
+    if (!L.__origRepMerges) L.__origRepMerges = JSON.parse(JSON.stringify(L.REP_ACCOUNT_MERGES));
+    var out = JSON.parse(JSON.stringify(L.__origRepMerges));
+    merges.forEach(function (m) {
+      var rk = repKey(m.rep), rep = Object.keys(out).find(function (r) { return repKey(r) === rk; }) || L.normalizeRep(m.rep);
+      var list = out[rep] || (out[rep] = []);
+      var row = list.find(function (x) { return L._acctKeyRaw(x[0]) === L._acctKeyRaw(m.to); });
+      if (!row) { row = [m.to, []]; list.push(row); }
+      if (row[1].indexOf(m.from) < 0) row[1].push(m.from);
+    });
+    L.REP_ACCOUNT_MERGES = out;
+    L._rmm = null; L._repAcctCache = {};
+    try {
+      [L.state && L.state.calls, L._callsFull].forEach(function (list) { if (Array.isArray(list)) L._canonCustomers(list); });
+      if (typeof L.buildAccountLinks === "function") L.buildAccountLinks();
+    } catch (e) {}
+  }
   async function sync(L, force) {
     var c = code(); if (!c) return;
     if (!force && Date.now() - lastSync < 300000) return;
@@ -302,6 +326,7 @@
       var d = await r.json();
       changes = d.changes || {};
       applyLists(L);
+      applyMerges(L, d.merges || []);
       if (L.forceUpdate) L.forceUpdate(); else if (L.setState) L.setState({});
     } catch (e) {}
   }
