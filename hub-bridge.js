@@ -61,25 +61,28 @@
   // Sign-in: a device that isn't signed in takes the hub's code. A device already signed in keeps its
   // own sign-in, so opening a rep's record while viewing as that rep in the hub never turns this
   // device into that rep. (A sign-in that came from an earlier hub link is replaced.)
-  var GO = null;
-  try {
-    var gh = location.hash || "";
-    var gm = /(?:^#|&)go=(quote|rem|visit|log|attn|call)(?:&|$)/.exec(gh);
-    if (gm && !/(?:^#|&)hubjob=1(?:&|$)/.test(gh)) {
-      var gp = new URLSearchParams(gh.slice(1));
-      GO = { go: gm[1], q: gp.get("q") || "", c: gp.get("c") || "", job: gp.get("job") || "", uid: gp.get("uid") || "", rep: gp.get("rep") || "", br: gp.get("br") || "", d: gp.get("d") || "" };
-      var gc = gp.get("ac");
-      if (gc) {
-        var sv = null; try { sv = JSON.parse(localStorage.getItem("aq_access") || "null"); } catch (e) {}
-        var fromHub = localStorage.getItem("aq_access_hub") === "1";
-        if (!sv || !sv.code || (fromHub && sv.code !== gc)) {
-          localStorage.setItem("aq_access", JSON.stringify({ code: gc }));
-          localStorage.setItem("aq_access_hub", "1");
-        }
+  //   #ac=CODE&go=open                                  Open quotes button: the Open Quotes list, filters cleared
+  // The hub keeps the Call Log loaded inside its own frame, so a second button press only changes the #
+  // part. readGo runs on load and again on every # change, so the app moves without reloading.
+  function readGo(gh) {
+    var gm = /(?:^#|&)go=(quote|rem|visit|log|attn|call|open)(?:&|$)/.exec(gh || "");
+    if (!gm || /(?:^#|&)hubjob=1(?:&|$)/.test(gh)) return null;
+    var gp = new URLSearchParams(gh.slice(1));
+    var g = { go: gm[1], q: gp.get("q") || "", c: gp.get("c") || "", job: gp.get("job") || "", uid: gp.get("uid") || "", rep: gp.get("rep") || "", br: gp.get("br") || "", d: gp.get("d") || "" };
+    var gc = gp.get("ac");
+    if (gc) {
+      var sv = null; try { sv = JSON.parse(localStorage.getItem("aq_access") || "null"); } catch (e) {}
+      var fromHub = localStorage.getItem("aq_access_hub") === "1";
+      if (!sv || !sv.code || (fromHub && sv.code !== gc)) {
+        localStorage.setItem("aq_access", JSON.stringify({ code: gc }));
+        localStorage.setItem("aq_access_hub", "1");
       }
-      history.replaceState(null, "", location.pathname + location.search);
     }
-  } catch (e) { GO = null; }
+    history.replaceState(null, "", location.pathname + location.search);
+    return g;
+  }
+  var GO = null;
+  try { GO = readGo(location.hash || ""); } catch (e) { GO = null; }
 
   var normQ = function (v) { return String(v || "").toUpperCase().replace(/\s+/g, "").replace(/[^A-Z0-9-]/g, ""); };
   var normC = function (v) { return String(v || "").toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").replace(/\b(inc|llc|co|corp|the)\b/g, " ").replace(/\s+/g, " ").trim(); };
@@ -101,6 +104,7 @@
     if (go.go === "call") return openCall(L, go);
     if (go.go === "attn") { try { L.goCalls(); setTimeout(function () { try { L.setState({ cl_branches: go.br ? [go.br] : [], cl_attn: !!go.br, attnDismissed: false, callPage: 0 }); } catch (e) {} }, 60); } catch (e) {} return; }
     if (go.go === "log") { try { L.goCalls(); setTimeout(function () { try { L.openCallForm(); } catch (e) {} }, 60); } catch (e) {} return; }
+    if (go.go === "open") { try { L.setState({ view: "open", page: 0, f_search: "", f_customers: [], f_outcome: "", f_month: "", f_facilities: [], f_division: "", f_quotedBy: "", f_product: "", f_amtBands: [], f_min: "", f_max: "", f_days: "" }); } catch (e) {} return; }
     if (go.go === "rem") return openReminder(L, go);
     if (go.go === "visit") return newVisit(L, go);
     var find = go.q || go.job;
@@ -164,6 +168,9 @@
     } catch (e) {}
   }
   if (GO) openFromHub(GO);
+  window.addEventListener("hashchange", function () {
+    try { var g = readGo(location.hash || ""); if (g) openFromHub(g); } catch (e) {}
+  });
 
   // Wait for the publish that the app starts after each upload
   async function waitPush(L) {
@@ -419,4 +426,46 @@
       await sleep(500);
     }
   })();
+})();
+
+/* Sales Hub only (Dec 3 2026). When LOCK is true, opening the Call Log on its own (its own tab or a
+   home-screen icon) sends the person to the Sales Hub, where the Call Log opens inside the hub.
+   Not affected: the hub's own frames (the Call Log inside the hub, the hidden weekly upload frame), and
+   anyone the hub is hidden from (Miami, New Angle Beveling, shower-door and other non-hub users). The hub
+   answers "hidden" (403) for those codes, so they keep using the Call Log on its own.
+   If the hub can't be reached, the Call Log opens as normal, so nobody is locked out of logging calls.
+   To turn it on: set LOCK = true and deploy. */
+(function () {
+  "use strict";
+  var LOCK = false;
+  var HUB = "https://aldora-sales-hub.netlify.app/";
+  if (!LOCK) return;
+  try { if (window.top !== window) return; } catch (e) { return; }
+  if (/(?:^#|&)hubjob=1(?:&|$)/.test(location.hash || "")) return;
+  function code() { try { var a = JSON.parse(localStorage.getItem("aq_access") || "null"); return a && a.code ? a.code : ""; } catch (e) { return ""; } }
+  function send() {
+    var d = document.createElement("div");
+    d.setAttribute("role", "alertdialog");
+    d.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:#0b2a2f;color:#fff;display:flex;align-items:center;justify-content:center;padding:24px;font:16px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;text-align:center";
+    d.innerHTML = '<div style="max-width:420px"><img src="./app-icon.png" alt="" width="64" height="64" style="border-radius:14px;margin-bottom:14px">' +
+      '<div style="font-size:22px;font-weight:700;margin-bottom:8px">The Call Log is in the Sales Hub now</div>' +
+      '<div style="opacity:.85;margin-bottom:20px">Log calls, follow up on quotes and check your reminders from the hub. Taking you there now.</div>' +
+      '<a href="' + HUB + '" style="display:inline-block;background:#fff;color:#075b65;font-weight:700;padding:12px 22px;border-radius:10px;text-decoration:none">Open the Sales Hub</a></div>';
+    (document.body || document.documentElement).appendChild(d);
+    setTimeout(function () { location.replace(HUB); }, 1800);
+  }
+  var checked = "";
+  async function check() {
+    var c = code();
+    if (!c || c === checked) return;
+    checked = c;
+    try {
+      var r = await fetch(HUB + "api/account-flags?lists=1", { headers: { "x-hub-code": c }, cache: "no-store" });
+      if (r.status === 403) return;   // hub hidden from this person: keep the Call Log on its own
+      if (r.ok) send();               // a hub user: go to the hub
+    } catch (e) {}                    // hub unreachable: let them log calls
+  }
+  check();
+  // Signed out on this device: the app's own sign-in runs first, then this checks the code it saved
+  setInterval(check, 2000);
 })();
