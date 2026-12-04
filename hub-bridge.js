@@ -108,7 +108,7 @@
     if (go.go === "rem") return openReminder(L, go);
     if (go.go === "visit") return newVisit(L, go);
     var find = go.q || go.job;
-    var clear = { page: 0, f_search: find, f_customers: [], f_outcome: "", f_month: "", f_facilities: [], f_division: "", f_quotedBy: "", f_product: "", f_amtBands: [], f_min: "", f_max: "", f_days: "" };
+    var clear = { page: 0, f_search: find, f_closed: "", f_customers: [], f_outcome: "", f_month: "", f_facilities: [], f_division: "", f_quotedBy: "", f_product: "", f_amtBands: [], f_min: "", f_max: "", f_days: "" };
     try {
       var logged = pick(typeof L.mergedLogged === "function" ? L.mergedLogged() : [], go);
       if (logged) {

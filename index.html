@@ -5295,10 +5295,20 @@ class Component extends DCLogic {
     branch: ['Coral Springs','Orlando','Miami','Atlanta','Louisville','Newport News','Charleston','VistaView','New Angle Beveling'],
     yesno: ['Yes','No'],
   };
-  goOpen = () => this.setState({ view: 'open', page: 0 });
-  goLogged = () => this.setState(st => st.loggedInit ? { view: 'logged', page: 0 } : { view: 'logged', page: 0, loggedInit: true, f_outcome: 'Still Pending', f_sort: 'amount_desc' });
+  // Logged Quotes defaults for every rep: all outcomes, Not closed in Fenevision, oldest first.
+  // Applied the first time a rep opens Logged Quotes each session and by Clear filters there.
+  LOGGED_DEFAULTS = { f_outcome: '', f_closed: 'no', f_sort: 'days_desc' };
+  // Open Quotes / Expiring keep their own sort, so the Logged default doesn't carry over.
+  _leaveLogged = (st) => st._sortIsLogged ? { _sortIsLogged: false, _logSort: st.f_sort, f_sort: st._openSort || 'amount_desc' } : {};
+  goOpen = () => this.setState(st => ({ view: 'open', page: 0, ...this._leaveLogged(st) }));
+  goLogged = () => this.setState(st => {
+    if (st.view === 'logged') return { page: 0 };
+    const sortSwap = st._sortIsLogged ? {} : { _sortIsLogged: true, _openSort: st.f_sort, f_sort: (st.loggedInit && st._logSort) || this.LOGGED_DEFAULTS.f_sort };
+    if (!st.loggedInit) return { view: 'logged', page: 0, loggedInit: true, ...this.LOGGED_DEFAULTS, ...sortSwap };
+    return { view: 'logged', page: 0, ...sortSwap };
+  });
   goMgmt = () => this.setState({ view: 'mgmt', page: 0 });
-  goExpiring = () => this.setState({ view: 'expiring', page: 0 });
+  goExpiring = () => this.setState(st => ({ view: 'expiring', page: 0, ...this._leaveLogged(st) }));
   CALLS_CODE = '0728'; // access code to unlock the Call Log preview
   // Always land on newest-first so the most recently logged call is the first thing you see
   goCalls = () => { this.loadCalls(); this.setState({ view: 'calls', callsPinErr: false, cl_sort: 'date_desc', callPage: 0 }); };
@@ -8025,7 +8035,7 @@ class Component extends DCLogic {
       return [...set].sort((a, b) => a.localeCompare(b));
     });
   }
-  clearFilters = () => this.setState({ f_amtBands:[], f_customers:[], custSearch:'', f_search:'', f_min:'', f_max:'', f_month:'', f_facilities:[], f_division:'', f_quotedBy:'', f_outcome:'', f_days:'', f_daysLeft:'', f_product:'', page: 0 });
+  clearFilters = () => this.setState(st => ({ f_amtBands:[], f_customers:[], custSearch:'', f_search:'', f_min:'', f_max:'', f_month:'', f_facilities:[], f_division:'', f_quotedBy:'', f_outcome:'', f_days:'', f_daysLeft:'', f_product:'', page: 0, ...(st.view === 'logged' ? this.LOGGED_DEFAULTS : {}) }));
   prevPage = () => this.setState(s => ({ page: Math.max(0, s.page - 1) }));
   nextPage = () => { const total = (this.state.view==='open'?this.openList():this.loggedList()).length; const pages = Math.max(1, Math.ceil(total/this.PAGE_SIZE)); this.setState(s => ({ page: Math.min(pages-1, s.page+1) })); };
 
