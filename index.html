@@ -3487,6 +3487,7 @@ class Component extends DCLogic {
     this.idbGet('officeWeeks').then(ow => { if (ow && typeof ow === 'object') this.setState({ officeWeeks: ow }); }).catch(() => {});
     this.idbGet('newReps').then(nr => { if (nr && typeof nr === 'object') this.setState({ newReps: nr }); }).catch(() => {});
     this.idbGet('reminders').then(rm => { if (Array.isArray(rm)) this.setState({ reminders: rm }); }).catch(() => {});
+    this.idbGet('remOutbox').then(ob => { if (Array.isArray(ob) && ob.length) this._queueRemOps(ob); }).catch(() => {});
     this.idbGet('offDays').then(od => { if (od && typeof od === 'object') this.setState({ offDays: od }); }).catch(() => {});
     this.idbGet('highFives').then(hf => { if (hf && hf.length) this.setState({ highFives: hf }); }).catch(() => {});
     this.idbGet('hfMine').then(m => { if (m && m.length) this.setState({ hfMine: m }); }).catch(() => {});
@@ -3504,6 +3505,7 @@ class Component extends DCLogic {
       if (this._lastRefresh && now - this._lastRefresh < 20000) return; // throttle
       this._lastRefresh = now;
       if (this._loadPendingFlags().length) this.flushFlags();
+      if (this._remOutbox && this._remOutbox.size) this._flushRemOutbox();
       this.loadAll();
     };
     document.addEventListener('visibilitychange', this._syncRefresh);
@@ -3694,8 +3696,28 @@ class Component extends DCLogic {
       return (rep === q.rep && facility === q.facility) ? q : { ...q, rep, facility };
     });
     if (cloud && Array.isArray(cloud.reminders)) {
-      const byU = new Map(); [...cloud.reminders, ...(this.state.reminders || [])].forEach(r => { if (!r || !r.uid) return; const p = byU.get(r.uid); if (!p || (r.editedAt || r.createdAt || 0) >= (p.editedAt || p.createdAt || 0)) byU.set(r.uid, r); });
+      // Reminder states saved as their own keys win over an older snapshot copy (check-offs a lost save dropped)
+      let cloudRem = cloud.reminders;
+      try {
+        const rs = await fetch(this.CLOUD_API + '?remstate=1', { headers: this._accessHeaders(), cache: 'no-store' }).then(x => x.ok ? x.json() : null);
+        const by = new Map(((rs && rs.list) || []).map(x => [String(x.uid), x]));
+        if (by.size) cloudRem = cloudRem.map(r => {
+          const x = r && r.uid ? by.get(String(r.uid)) : null;
+          if (!x || x.editedAt < this._remStamp(r)) return r;
+          const n = { ...r, editedAt: x.editedAt };
+          if (x.state === 'deleted') n.deleted = true;
+          else if (x.state === 'done') { n.done = true; n.doneAt = x.doneAt || r.doneAt || x.editedAt; }
+          else { n.done = false; n.doneAt = null; if (x.due) n.due = x.due; }
+          return n;
+        });
+      } catch (e) {}
+      const cloudBy = new Map(cloudRem.filter(r => r && r.uid).map(r => [r.uid, r]));
+      const byU = new Map(); [...cloudRem, ...(this.state.reminders || [])].forEach(r => { if (!r || !r.uid) return; const p = byU.get(r.uid); if (!p || this._remStamp(r) >= this._remStamp(p)) byU.set(r.uid, r); });
       const merged = [...byU.values()]; this.idbSet('reminders', merged).catch(() => {}); this.setState({ reminders: merged });
+      // Changes on this phone the team copy never got (a check-off whose save failed before the outbox
+      // existed): send them now so the Sales Hub and everyone else catch up
+      const behind = (this.state.reminders || []).filter(r => r && r.uid && r.editedAt && (!cloudBy.has(r.uid) || this._remStamp(r) > this._remStamp(cloudBy.get(r.uid))));
+      if (behind.length) this._queueRemOps(behind);
     }
     setTimeout(() => this._matchInactiveReps(), 0);
     this._storedFull = stored; this._importedFull = imported; this._dataLoadedAt = Date.now(); this._rowsFull = fixedRows; this.buildAccountLinks();
@@ -5396,10 +5418,43 @@ class Component extends DCLogic {
     const me = this.state.f_rep ? this.normalizeRep(this.state.f_rep) : '';
     return me ? all.filter(r => this.normalizeRep(r.rep || '') === me) : [];
   }
+  // Every reminder change goes into an outbox kept on this phone until the server confirms it (Dec 4 2026).
+  // Before this, a failed save was dropped: the rep saw the reminder checked off, but the Sales Hub and
+  // everyone else kept seeing it open.
   _saveReminders(list, ops) {
     this.setState({ reminders: list });
     this.idbSet('reminders', list).catch(() => {});
-    if (ops && ops.length && this.pushCloud) this.pushCloud({ upsertReminders: ops }).catch(() => {});
+    if (ops && ops.length) this._queueRemOps(ops);
+  }
+  _remStamp(r) { return +(r && r.editedAt) || +(r && r.createdAt) || 0; }
+  _queueRemOps(ops) {
+    const q = this._remOutbox || (this._remOutbox = new Map());
+    ops.forEach(r => { if (!r || !r.uid) return; const p = q.get(r.uid); if (!p || this._remStamp(r) >= this._remStamp(p)) q.set(r.uid, r); });
+    this.idbSet('remOutbox', [...q.values()]).catch(() => {});
+    this._flushRemOutbox();
+  }
+  async _flushRemOutbox() {
+    const q = this._remOutbox;
+    if (!q || !q.size || !this.pushCloud) return;
+    if (this._remFlushing) { this._remFlushAgain = true; return; }
+    this._remFlushing = true;
+    clearTimeout(this._remRetryT);
+    const sent = [...q.values()];
+    let r = null;
+    try { r = await this.pushCloud({ upsertReminders: sent }); } catch (e) { r = null; }
+    if (r && r.ok) {
+      // Take off only what was sent and not changed again since
+      sent.forEach(x => { const c = q.get(x.uid); if (c && this._remStamp(c) <= this._remStamp(x)) q.delete(x.uid); });
+      this.idbSet('remOutbox', [...q.values()]).catch(() => {});
+      this._remFailNoted = false;
+      // Inside the Sales Hub: tell it to reload Home so the bell drops the reminder right away
+      try { if (window.parent && window.parent !== window) window.parent.postMessage({ type: 'hub-refresh' }, '*'); } catch (e) {}
+    } else {
+      if (!this._remFailNoted) { this._remFailNoted = true; this.toast('⚠ Reminder saved on this phone. Team sync failed, retrying.'); }
+      this._remRetryT = setTimeout(() => this._flushRemOutbox(), 30000);
+    }
+    this._remFlushing = false;
+    if (this._remFlushAgain) { this._remFlushAgain = false; if (q.size) this._flushRemOutbox(); }
   }
   addReminder(r) {
     r = this._remFixDue({ createdAt: Date.now(), ...r });

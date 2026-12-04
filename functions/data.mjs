@@ -93,6 +93,67 @@ const logUsage = async (store, who, app) => {
 };
 const isFred = (who) => !!who && who.role === "all" && /fred\s*haas/i.test(who.label || "");
 
+// Reminder state keys (Dec 4 2026). A check-off, delete or reschedule is also saved as its own small key,
+// written before the big snapshot is touched. The snapshot is read, changed and written back whole, so a
+// rep logging a call at the same moment could overwrite a check-off. These keys can't be overwritten that
+// way, and every reader (this app and the Sales Hub) lays them over the snapshot's reminders.
+// Key: remstate/<uid>~<editedAt>~<done|open|deleted>~<due>~<doneAt>. The state lives in the name, so one
+// list call reads them all with no per-key fetch.
+const REMK = "remstate/";
+const remStamp = (r) => +(r && r.editedAt) || +(r && r.createdAt) || 0;
+const remStateOf = (r) => (r.deleted ? "deleted" : r.done ? "done" : "open");
+const remKeyOf = (r) => REMK + encodeURIComponent(String(r.uid)) + "~" + remStamp(r) + "~" + remStateOf(r) + "~" +
+  (/^\d{4}-\d{2}-\d{2}$/.test(r.due || "") ? r.due : "") + "~" + (+r.doneAt || 0);
+const parseRemKey = (k) => {
+  const [u, e, st, due, da] = String(k).slice(REMK.length).split("~");
+  if (!u || !/^(done|open|deleted)$/.test(st || "")) return null;
+  return { key: k, uid: decodeURIComponent(u), editedAt: +e || 0, state: st, due: due || "", doneAt: +da || 0 };
+};
+async function readRemState(store) {
+  const by = new Map();
+  const { blobs } = await store.list({ prefix: REMK });
+  (blobs || []).forEach((b) => { const x = parseRemKey(b.key); if (!x) return; const p = by.get(x.uid); if (!p || x.editedAt >= p.editedAt) by.set(x.uid, x); });
+  return by;
+}
+async function writeRemState(store, ops) {
+  for (const r of ops) {
+    if (!r || !r.uid || !remStamp(r)) continue;
+    const key = remKeyOf(r);
+    try {
+      await store.set(key, "1");
+      // Drop this reminder's older state keys so the list stays one key per reminder
+      const { blobs } = await store.list({ prefix: REMK + encodeURIComponent(String(r.uid)) + "~" });
+      for (const b of blobs || []) { const x = parseRemKey(b.key); if (x && b.key !== key && x.editedAt < remStamp(r)) await store.delete(b.key).catch(() => {}); }
+    } catch (e) {}
+  }
+}
+// Lay the state keys over a reminder list. Returns the new list and whether anything changed.
+const applyRemState = (list, by) => {
+  let changed = false;
+  const out = (Array.isArray(list) ? list : []).map((r) => {
+    const x = r && r.uid ? by.get(String(r.uid)) : null;
+    if (!x || x.editedAt < remStamp(r)) return r;
+    const same = remStateOf(r) === x.state && (!x.due || r.due === x.due) && remStamp(r) === x.editedAt;
+    if (same) return r;
+    changed = true;
+    const n = { ...r, editedAt: x.editedAt };
+    if (x.state === "deleted") n.deleted = true;
+    else if (x.state === "done") { n.done = true; n.doneAt = x.doneAt || r.doneAt || x.editedAt; }
+    else { n.done = false; n.doneAt = null; if (x.due) n.due = x.due; }
+    return n;
+  });
+  return { list: out, changed };
+};
+const mergeReminders = (cur, ops) => {
+  const byUid = new Map((Array.isArray(cur) ? cur : []).filter((x) => x && x.uid).map((x) => [x.uid, x]));
+  ops.forEach((r) => {
+    if (!r || !r.uid) return;
+    const p = byUid.get(r.uid);
+    if (!p || remStamp(r) >= remStamp(p)) byUid.set(r.uid, r);
+  });
+  return [...byUid.values()].slice(-20000);
+};
+
 export default async (req) => {
   const store = getStore({ name: "aldora-data", consistency: "strong" });
   const url = new URL(req.url);
@@ -131,6 +192,13 @@ export default async (req) => {
 
   if (req.method === "OPTIONS") {
     return new Response("", { headers: CORS });
+  }
+
+  // Reminder states only (small). The app lays these over the snapshot's reminders after it loads.
+  if (req.method === "GET" && url.searchParams.get("remstate") === "1") {
+    let list = [];
+    try { list = [...(await readRemState(store)).values()].map(({ key, ...x }) => x); } catch (e) {}
+    return new Response(JSON.stringify({ ok: true, list }), { headers: JSONH });
   }
 
   if (req.method === "GET") {
@@ -174,6 +242,10 @@ export default async (req) => {
       }
       incoming = JSON.parse(raw || "{}");
     } catch (e) { return new Response(JSON.stringify({ ok: false, error: "bad json" }), { status: 400, headers: { "content-type": "application/json", ...CORS } }); }
+
+    // Reminder check-offs first, as their own keys, before the big snapshot read and write
+    const remOps = Array.isArray(incoming.upsertReminders) ? incoming.upsertReminders.filter((r) => r && r.uid) : [];
+    if (remOps.length) await writeRemState(store, remOps);
 
     let existing = {};
     try { existing = JSON.parse((await store.get("snapshot", { type: "text" })) || "{}"); } catch (e) {}
@@ -347,16 +419,10 @@ export default async (req) => {
     }
 
     // Reminders — insert or replace by uid (newest edit wins), so check-offs sync across devices.
-    if (Array.isArray(incoming.upsertReminders) && incoming.upsertReminders.length) {
-      const cur = Array.isArray(merged.reminders) ? merged.reminders : [];
-      const byUid = new Map(cur.filter((x) => x && x.uid).map((x) => [x.uid, x]));
-      incoming.upsertReminders.forEach((r) => {
-        if (!r || !r.uid) return;
-        const p = byUid.get(r.uid);
-        if (!p || (r.editedAt || r.createdAt || 0) >= (p.editedAt || p.createdAt || 0)) byUid.set(r.uid, r);
-      });
-      merged.reminders = [...byUid.values()].slice(-20000);
-    }
+    if (remOps.length) merged.reminders = mergeReminders(merged.reminders, remOps);
+    // Every save also folds in any reminder state a lost write dropped, so the snapshot heals itself
+    let remBy = null;
+    try { remBy = await readRemState(store); const a = applyRemState(merged.reminders, remBy); if (a.changed) merged.reminders = a.list; } catch (e) {}
     // Call attention-done keys (plain strings)
     if (Array.isArray(incoming.appendAttnDone) && incoming.appendAttnDone.length) {
       const cur = Array.isArray(merged.attnDoneKeys) ? merged.attnDoneKeys : [];
@@ -392,6 +458,39 @@ export default async (req) => {
     merged.updatedAt = Date.now();
 
     await store.set("snapshot", JSON.stringify(merged));
+    // Check that this save stuck (Dec 4 2026). The snapshot is read, changed and written back whole, so a
+    // save from another phone in the same few seconds can land on top and drop what this one added. Re-read,
+    // and put back any reminder change or logged call, follow-up, verbal quote or High Five that went missing.
+    const APPENDS = [["liveLog", incoming.appendLog, 12000], ["marketIntel", incoming.appendMarket, 6000], ["liveQuotes", incoming.appendVerbal, 6000],
+      ["calls", incoming.appendCalls, 40000], ["highFives", incoming.appendHighFives, 8000]]
+      .map(([f, items, cap]) => [f, (Array.isArray(items) ? items : []).filter((x) => x && x.uid), cap]).filter(([, items]) => items.length);
+    if (remOps.length || APPENDS.length) {
+      const missing = (snap) => {
+        const m = new Map((Array.isArray(snap.reminders) ? snap.reminders : []).filter((x) => x && x.uid).map((x) => [x.uid, x]));
+        const remBad = remOps.some((r) => { const p = m.get(r.uid); return !p || remStamp(p) < remStamp(r); });
+        const lost = APPENDS.map(([f, items, cap]) => { const have = new Set((Array.isArray(snap[f]) ? snap[f] : []).map((x) => x && x.uid));
+          return [f, items.filter((x) => !have.has(x.uid)), cap]; }).filter(([, items]) => items.length);
+        return { remBad, lost };
+      };
+      for (let i = 0; i < 3; i++) {
+        await new Promise((res) => setTimeout(res, 400));
+        let fresh;
+        try { fresh = JSON.parse((await store.get("snapshot", { type: "text" })) || "{}"); } catch (e) { break; }
+        const { remBad, lost } = missing(fresh);
+        if (!remBad && !lost.length) break;
+        if (remBad) {
+          fresh.reminders = mergeReminders(fresh.reminders, remOps);
+          if (remBy) { const a = applyRemState(fresh.reminders, remBy); if (a.changed) fresh.reminders = a.list; }
+        }
+        for (const [f, items, cap] of lost) {
+          let cur = (Array.isArray(fresh[f]) ? fresh[f] : []).concat(items.map((x) => (FIX_FIELDS.includes(f) ? fixRecord(x) : x)));
+          if (cap && cur.length > cap) cur = cur.slice(cur.length - cap);
+          fresh[f] = cur;
+        }
+        fresh.updatedAt = Date.now();
+        await store.set("snapshot", JSON.stringify(fresh));
+      }
+    }
     return new Response(JSON.stringify({ ok: true, updatedAt: merged.updatedAt }), {
       headers: { "content-type": "application/json", ...CORS },
     });
